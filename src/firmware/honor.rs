@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use worker::{Fetch, Headers, Method, Request, RequestInit, Result};
 
 use super::DeviceCredentials;
@@ -12,13 +13,15 @@ pub(crate) async fn version_check(f: &OtaFields<'_>, credentials: &DeviceCredent
         serde_json::json!({ "versionNumber": f.cust, "versionPackageType": 3 }),
         serde_json::json!({ "versionNumber": f.preload, "versionPackageType": 4 }),
     ];
+    //differ from huawei, it is 13.
     if let Some(patch) = f.patch {
-        rules.push(serde_json::json!({ "versionNumber": patch, "versionPackageType": 8 }));
+        rules.push(serde_json::json!({ "versionNumber": patch, "versionPackageType": 13 }));
     }
+    //wtf it is..
     let body = serde_json::json!({
         "commonRules": {
             "devModel": f.dev, "plmn": "-", "subGroup": "", "updateAction": f.update_action.as_str(),
-            "vendorCountry": f.vendor, "verGroup": ""
+            "vendorCountry": f.vendor, "verGroup": "", "subGroup": "PHASE03","verGroup": "SERVICE",
         },
         "cotaInfo": { "country": "DEFAULT", "vendorCota": "", "vendorExpiredTime": "" },
         "deviceCertificate": credentials.certificate,
@@ -42,9 +45,10 @@ pub(crate) async fn version_check(f: &OtaFields<'_>, credentials: &DeviceCredent
 }
 
 #[derive(Deserialize)]
-struct HonorResponse {
-    status: u32,
-    result: Option<HonorResult>,
+struct HonorResponse<'a> {
+    status: i64,
+    #[serde(borrow)]
+    result: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -58,19 +62,15 @@ struct HonorResult {
 }
 
 pub(crate) fn parse_response(body: &str) -> std::result::Result<VersionCheckResult, serde_json::Error> {
-    let response: HonorResponse = serde_json::from_str(body)?;
-    let mut result = VersionCheckResult {
-        status: response.status.to_string(), packages: Vec::new(), matches: Vec::new(),
+    let HonorResponse { status, result } = serde_json::from_str(body)?;
+    let (0, Some(raw)) = (status, result) else {
+        return Ok(VersionCheckResult {
+            status: status.to_string(), packages: Vec::new(), matches: Vec::new(),
+        });
     };
-    if response.status == 0 {
-        if let Some(mut inner) = response.result {
-            result.status = inner.check_result.to_string();
-            // Numeric versions describe changelog.xml, not downloadable firmware.
-            inner.packages.retain(|package| package.version_number.is_empty()
-                || !package.version_number.bytes().all(|b| b.is_ascii_digit()));
-            result.packages = inner.packages;
-            result.matches = inner.matches;
-        }
-    }
-    Ok(result)
+    let HonorResult { check_result, mut packages, matches } = serde_json::from_str(raw.get())?;
+    // Numeric versions describe changelog.xml, not downloadable firmware.
+    packages.retain(|package| package.version_number.is_empty()
+        || !package.version_number.bytes().all(|b| b.is_ascii_digit()));
+    Ok(VersionCheckResult { status: check_result.to_string(), packages, matches })
 }
