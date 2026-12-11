@@ -15,27 +15,31 @@ WITH devices AS (
            substring(code FROM '^[A-Z0-9]{3,}-[A-Z]+([0-9]{1,6})')::int AS digits
     FROM (SELECT DISTINCT brand, dev, upper(dev) AS code FROM firmware_submissions) d
 ), models AS (
-    SELECT model_name, brand, source_file = brand || '_cn' AS cn, code, split_part(code, '-', 1) AS family,
+    SELECT model_name, brand, source_file = brand || '_cn' AS cn, is_manual, code, split_part(code, '-', 1) AS family,
            regexp_replace(split_part(code, '-', 1), '([0-9])[A-Z]+$', '\1') AS family_root,
            substring(code FROM '^[A-Z0-9]{3,}-([A-Z]+)[0-9]') AS letters,
            substring(code FROM '^[A-Z0-9]{3,}-[A-Z]+([0-9]{1,6})')::int AS digits
-    FROM (SELECT model_name, source_file, split_part(source_file, '_', 1) AS brand,
+    FROM (SELECT model_name, source_file, source_file = 'manual_huawei' AS is_manual,
+                 CASE source_file WHEN 'manual_huawei' THEN 'huawei' ELSE split_part(source_file, '_', 1) END AS brand,
                  upper(regexp_replace(model, '^.*\s', '')) AS code
           FROM device_models
-          WHERE starts_with(source_file, 'huawei_') OR starts_with(source_file, 'honor_')) m
+          WHERE source_file = 'manual_huawei'
+             OR starts_with(source_file, 'huawei_') OR starts_with(source_file, 'honor_')) m
 ),
--- 机型名候选取最优一档：精确（可跨品牌，同品牌优先）> 提交型号多一位 > 机型表多一位 > CN 尾缀 > 同前缀系列 > 数字系列去字母尾缀；
--- 非精确档只用同品牌；系列内比网络字母（全同 > 首字母同 > 其他）和数字距离，最后中国来源优先，并列名称用 " / " 连接。
+-- 手工名称仅匹配同品牌完整型号，在精确匹配中优先于同步名称。
+-- 同步名称按精确、型号多一位、机型表多一位、CN 尾缀、同前缀系列、数字同系列依次匹配。
+-- 精确匹配同品牌优先；其余仅限同品牌。系列按网络字母和数字距离排序，最后中国来源优先，并列名称用 " / " 连接。
 candidates AS (
     SELECT d.brand, d.dev, m.model_name,
            rank() OVER (PARTITION BY d.brand, d.dev ORDER BY
-               t.tier, m.brand <> d.brand,
+               t.tier, m.brand <> d.brand, NOT m.is_manual,
                CASE WHEN t.tier < 4 OR m.letters = d.letters THEN 0
                     WHEN left(m.letters, 1) = left(d.letters, 1) THEN 1 ELSE 2 END,
                CASE WHEN t.tier < 4 THEN 0 ELSE abs(m.digits - d.digits) END,
                NOT m.cn) AS position
     FROM devices d
     JOIN models m ON m.family_root = d.family_root
+       AND (NOT m.is_manual OR (m.brand = d.brand AND m.code = d.code))
     CROSS JOIN LATERAL (SELECT CASE
         WHEN m.family <> d.family THEN 5
         WHEN m.code = d.code THEN 0

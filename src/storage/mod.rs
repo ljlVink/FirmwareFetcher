@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 const APPLIED_MIGRATIONS_SQL: &str = "SELECT version FROM schema_migrations ORDER BY version";
 const RECORD_MIGRATION_SQL: &str = "INSERT INTO schema_migrations (version) VALUES ($1::integer) ON CONFLICT (version) DO NOTHING";
 
-const MIGRATIONS: [(u32, &str); 10] = [
+const MIGRATIONS: [(u32, &str); 11] = [
     (1, include_str!("../../migrations/001_verified_firmware.sql")),
     (2, include_str!("../../migrations/002_content_dedup.sql")),
     (3, include_str!("../../migrations/003_device_models.sql")),
@@ -30,6 +30,7 @@ const MIGRATIONS: [(u32, &str); 10] = [
     (8, include_str!("../../migrations/008_submission_source.sql")),
     (9, include_str!("../../migrations/009_url_set_key.sql")),
     (10, include_str!("../../migrations/010_normalize_ff_targets.sql")),
+    (11, include_str!("../../migrations/011_manual_models.sql")),
 ];
 
 thread_local! {
