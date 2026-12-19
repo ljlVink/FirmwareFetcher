@@ -38,26 +38,39 @@ pub(crate) fn url_set_key(packages: &[FirmwarePackage]) -> Option<String> {
     Some(format!("urlset:v1:{:x}", digest.finalize()))
 }
 
+pub(crate) struct VerifiedPackageSet {
+    pub(crate) content_key: String,
+    pub(crate) has_full_base: bool,
+}
+
 /// Huawei: only upstream XML file identities participate, never version labels or URLs.
 /// Honor: the CDN rejects Workers egress, so identity is the manifest URL path
 /// (scheme-insensitive). Package boundaries and repeated packages/entries are preserved.
-pub(crate) async fn content_key(
+pub(crate) async fn verify(
     brand: &str,
     packages: &[FirmwarePackage],
-) -> Result<String, String> {
+) -> Result<VerifiedPackageSet, String> {
     let sources = sources(brand, packages)?;
     if brand == "honor" {
-        return url_key(&sources);
+        return Ok(VerifiedPackageSet {
+            content_key: url_key(&sources)?,
+            has_full_base: false,
+        });
     }
-    let identities = stream::iter(sources)
+    let manifests = stream::iter(sources)
         .map(|(url, selection)| async move {
             let xml = fetch_xml(&url).await?;
-            package_identity(&xml, selection.as_deref())
+            package_manifest(&xml, selection.as_deref())
         })
         .buffer_unordered(XML_FETCH_CONCURRENCY)
         .try_collect::<Vec<_>>()
         .await?;
-    combine(identities, b"FirmwareFetcher XML content v1\0", "xml")
+    let has_full_base = manifests.iter().any(|(_, full_base)| *full_base);
+    let identities = manifests.into_iter().map(|(identity, _)| identity).collect();
+    Ok(VerifiedPackageSet {
+        content_key: combine(identities, b"FirmwareFetcher XML content v1\0", "xml")?,
+        has_full_base,
+    })
 }
 
 fn url_key(sources: &[(String, Option<String>)]) -> Result<String, String> {
@@ -395,20 +408,32 @@ fn downloads(node: &Node, kind: &str, fields: &[&str], out: &mut Vec<Vec<u8>>) -
     Ok(())
 }
 
-pub(crate) fn package_identity(xml: &[u8], selection: Option<&str>) -> Result<[u8; 32], String> {
+fn is_full_base_path(spath: &str) -> bool {
+    let filename = spath.rsplit(['/', '\\']).next().unwrap_or(spath);
+    let suffix = "_full_base.zip";
+    filename.len() > suffix.len()
+        && filename.as_bytes()[filename.len() - suffix.len()..]
+            .eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+pub(crate) fn package_manifest(xml: &[u8], selection: Option<&str>) -> Result<([u8; 32], bool), String> {
     let root = parse(xml)?;
     let mut records = Vec::new();
     let mut matches = 0;
+    let mut has_full_base = false;
     for node in &root.children {
         match node.name.as_str() {
             "files" => {
                 for file in node.children.iter().filter(|file| file.name == "file") {
+                    let spath = field(file, "spath", None, false)?;
                     if let Some(filename) = selection {
-                        let spath = field(file, "spath", None, false)?;
                         if spath.rsplit('/').next() != Some(filename) {
                             continue;
                         }
                         matches += 1;
+                    }
+                    if is_full_base_path(&spath) {
+                        has_full_base = true;
                     }
                     records.push(record(file, "file", &["spath", "dpath", "operation", "sha256", "size"])?);
                 }
@@ -434,7 +459,7 @@ pub(crate) fn package_identity(xml: &[u8], selection: Option<&str>) -> Result<[u
         digest.update((record.len() as u64).to_be_bytes());
         digest.update(record);
     }
-    Ok(digest.finalize().into())
+    Ok((digest.finalize().into(), has_full_base))
 }
 
 fn combine(mut packages: Vec<[u8; 32]>, domain: &[u8], prefix: &str) -> Result<String, String> {
@@ -453,8 +478,52 @@ fn combine(mut packages: Vec<[u8; 32]>, domain: &[u8], prefix: &str) -> Result<S
 
 #[cfg(test)]
 mod tests {
-    use super::{url_key, url_set_key};
+    use super::{is_full_base_path, package_manifest, url_key, url_set_key};
     use crate::domain::FirmwarePackage;
+
+    #[test]
+    fn full_base_path_matches_only_prefixed_full_base_zip() {
+        assert!(is_full_base_path("update_full_base.zip"));
+        assert!(is_full_base_path("full/update_full_base.zip"));
+        assert!(is_full_base_path("dir\\sd_full_base.ZIP"));
+        assert!(is_full_base_path("中文_full_base.zip"));
+        assert!(!is_full_base_path("_full_base.zip"));
+        assert!(!is_full_base_path("update_base.zip"));
+        assert!(!is_full_base_path("update_full_cust_ALN-AL00_all_cn.zip"));
+        assert!(!is_full_base_path("update_full_base.zip.bak"));
+    }
+
+    #[test]
+    fn package_manifest_detects_full_base_from_verified_files() {
+        let sha = "a".repeat(64);
+        let full_xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><root><files>
+            <file><spath>changelog_base.xml</spath><dpath>changelog_base.xml</dpath><operation>c</operation><sha256>{sha}</sha256><size>10</size></file>
+            <file><spath>update_full_base.zip</spath><dpath>update_full_base.zip</dpath><operation>c</operation><sha256>{sha}</sha256><size>100</size></file>
+            </files></root>"#
+        );
+        let inc_xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><root><files>
+            <file><spath>update_base.zip</spath><dpath>update_base.zip</dpath><operation>c</operation><sha256>{sha}</sha256><size>100</size></file>
+            </files></root>"#
+        );
+        let cust_xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><root><files>
+            <file><spath>update_full_cust_ALN-AL00_all_cn.zip</spath><dpath>update_full_cust_ALN-AL00_all_cn.zip</dpath><operation>c</operation><sha256>{sha}</sha256><size>100</size></file>
+            </files></root>"#
+        );
+
+        let (_, full_base) = package_manifest(full_xml.as_bytes(), None).unwrap();
+        assert!(full_base);
+        let (_, selected_full) = package_manifest(full_xml.as_bytes(), Some("update_full_base.zip")).unwrap();
+        assert!(selected_full);
+        let (_, selected_changelog) = package_manifest(full_xml.as_bytes(), Some("changelog_base.xml")).unwrap();
+        assert!(!selected_changelog);
+        let (_, inc_base) = package_manifest(inc_xml.as_bytes(), None).unwrap();
+        assert!(!inc_base);
+        let (_, cust_base) = package_manifest(cust_xml.as_bytes(), None).unwrap();
+        assert!(!cust_base);
+    }
 
     #[test]
     fn honor_url_key_ignores_scheme_and_order_but_not_path() {

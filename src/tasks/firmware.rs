@@ -216,7 +216,7 @@ pub(super) fn log_target(target: &str) -> String {
     }).collect()
 }
 
-async fn save(repository: &Repository, input: &FirmwareInput, firmware: &CheckedFirmware) -> Result<bool> {
+async fn save(repository: &Repository, input: &mut FirmwareInput, firmware: &CheckedFirmware) -> Result<bool> {
     service::save_with_repository(repository, input, &firmware.target, &firmware.packages, SubmissionSource::AutoRefresh)
         .await
         .map(|saved| saved.is_some())
@@ -302,14 +302,18 @@ pub(super) async fn process_batch(
     };
 
     let mut recovery_tasks = Vec::new();
-    for (index, upgrade, diff, url_key) in upgrade_hits {
+    for (index, mut upgrade, diff, url_key) in upgrade_hits {
         let already_saved = url_key.as_deref().is_some_and(|key| existing_keys.contains(key));
         if already_saved {
             console_log!("OTA refresh: duplicate action=upgrade target={}", log_target(&diff.target));
         } else {
-            match save(repo, &upgrade, &diff).await {
+            match save(repo, &mut upgrade, &diff).await {
                 Ok(true) => {
-                    console_log!("OTA refresh: inserted action=upgrade target={}", log_target(&diff.target));
+                    console_log!(
+                        "OTA refresh: inserted action={} target={}",
+                        upgrade.upgrade_or_erec.as_str(),
+                        log_target(&diff.target)
+                    );
                     if let Some(key) = url_key {
                         existing_keys.insert(key);
                     }
@@ -320,7 +324,11 @@ pub(super) async fn process_batch(
                     });
                 }
                 Ok(false) => {
-                    console_log!("OTA refresh: duplicate action=upgrade target={}", log_target(&diff.target));
+                    console_log!(
+                        "OTA refresh: duplicate action={} target={}",
+                        upgrade.upgrade_or_erec.as_str(),
+                        log_target(&diff.target)
+                    );
                     if let Some(key) = url_key {
                         existing_keys.insert(key);
                     }
@@ -419,13 +427,13 @@ pub(super) async fn process_batch(
         }
     }
 
-    for (index, recovery, full, url_key) in recovery_hits {
+    for (index, mut recovery, full, url_key) in recovery_hits {
         let already_saved = url_key.as_deref().is_some_and(|key| existing_keys.contains(key));
         if already_saved {
             console_log!("OTA refresh: duplicate action=recovery target={}", log_target(&full.target));
             continue;
         }
-        match save(repo, &recovery, &full).await {
+        match save(repo, &mut recovery, &full).await {
             Ok(true) => {
                 console_log!("OTA refresh: inserted action=recovery target={}", log_target(&full.target));
                 if let Some(key) = url_key {

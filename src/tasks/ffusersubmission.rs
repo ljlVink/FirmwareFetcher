@@ -302,14 +302,14 @@ pub(super) async fn process_batch(
             continue;
         }
         let [base, cust, preload] = &job.requirements;
-        let input = FirmwareInput {
+        let mut input = FirmwareInput {
             brand: "huawei", dev: job.model.clone(), vendor: job.vendor.clone(),
             base: base.clone(), cust: cust.clone(), preload: preload.clone(),
             patch: None, upgrade_or_erec: UpdateAction::Recovery,
         };
         let saved = service::save_with_repository(
             repo,
-            &input,
+            &mut input,
             &job.target,
             &job.packages,
             SubmissionSource::Ffusersubmission,

@@ -190,8 +190,8 @@ async fn create_manual(mut req: Request, ctx: RouteContext<Context>) -> Result<R
     save(input, target, packages, SubmissionSource::ErecThreePackage, &ctx.env, &ctx.data).await
 }
 
-async fn save(input: FirmwareInput, target: String, packages: Vec<FirmwarePackage>, source: SubmissionSource, env: &Env, context: &Context) -> Result<Response> {
-    let result = match service::save(env, &input, &target, &packages, source).await {
+async fn save(mut input: FirmwareInput, target: String, packages: Vec<FirmwarePackage>, source: SubmissionSource, env: &Env, context: &Context) -> Result<Response> {
+    let result = match service::save(env, &mut input, &target, &packages, source).await {
         Ok(Some(body)) => body,
         Ok(None) => return api_error("An identical package already exists", 409),
         Err(SaveError::Fingerprint(message)) => {

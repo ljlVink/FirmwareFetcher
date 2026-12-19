@@ -1,6 +1,6 @@
 use worker::{console_log, Env};
 
-use crate::domain::{FirmwareInput, FirmwarePackage, LegacyFirmware, SubmissionSource};
+use crate::domain::{FirmwareInput, FirmwarePackage, LegacyFirmware, SubmissionSource, UpdateAction};
 use crate::firmware::fingerprint;
 use crate::storage::Repository;
 
@@ -15,31 +15,41 @@ impl From<worker::Error> for SaveError {
     }
 }
 
+pub(crate) fn resolve_action(action: UpdateAction, has_full_base: bool) -> UpdateAction {
+    if has_full_base && action == UpdateAction::Upgrade {
+        UpdateAction::Recovery
+    } else {
+        action
+    }
+}
+
 pub(crate) async fn save(
     env: &Env,
-    input: &FirmwareInput,
+    input: &mut FirmwareInput,
     target: &str,
     packages: &[FirmwarePackage],
     source: SubmissionSource,
 ) -> Result<Option<String>, SaveError> {
-    let key = fingerprint::content_key(input.brand, packages)
+    let verified = fingerprint::verify(input.brand, packages)
         .await
         .map_err(SaveError::Fingerprint)?;
+    input.upgrade_or_erec = resolve_action(input.upgrade_or_erec, verified.has_full_base);
     let repository = Repository::connect(env).await?;
-    save_with_key(&repository, input, target, packages, &key, source).await
+    save_with_key(&repository, input, target, packages, &verified.content_key, source).await
 }
 
 pub(crate) async fn save_with_repository(
     repository: &Repository,
-    input: &FirmwareInput,
+    input: &mut FirmwareInput,
     target: &str,
     packages: &[FirmwarePackage],
     source: SubmissionSource,
 ) -> Result<Option<String>, SaveError> {
-    let key = fingerprint::content_key(input.brand, packages)
+    let verified = fingerprint::verify(input.brand, packages)
         .await
         .map_err(SaveError::Fingerprint)?;
-    save_with_key(repository, input, target, packages, &key, source).await
+    input.upgrade_or_erec = resolve_action(input.upgrade_or_erec, verified.has_full_base);
+    save_with_key(repository, input, target, packages, &verified.content_key, source).await
 }
 
 async fn save_with_key(
@@ -64,8 +74,8 @@ async fn baseline_legacy(
     legacy: Vec<LegacyFirmware>,
 ) -> worker::Result<()> {
     for record in legacy {
-        let key = match fingerprint::content_key(brand, &record.packages).await {
-            Ok(key) => key,
+        let key = match fingerprint::verify(brand, &record.packages).await {
+            Ok(verified) => verified.content_key,
             Err(_) => {
                 console_log!("XML baseline unavailable submission_id={}", record.id);
                 continue;
@@ -74,4 +84,20 @@ async fn baseline_legacy(
         repository.set_legacy_fingerprint(&record.id, &key, brand).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_action;
+    use crate::domain::UpdateAction;
+
+    #[test]
+    fn resolve_action_promotes_only_upgrade_when_full_base_is_present() {
+        assert_eq!(resolve_action(UpdateAction::Upgrade, true), UpdateAction::Recovery);
+        assert_eq!(resolve_action(UpdateAction::Upgrade, false), UpdateAction::Upgrade);
+        assert_eq!(resolve_action(UpdateAction::Recovery, true), UpdateAction::Recovery);
+        assert_eq!(resolve_action(UpdateAction::Recovery, false), UpdateAction::Recovery);
+        assert_eq!(resolve_action(UpdateAction::Rollback, true), UpdateAction::Rollback);
+        assert_eq!(resolve_action(UpdateAction::Rollback, false), UpdateAction::Rollback);
+    }
 }
