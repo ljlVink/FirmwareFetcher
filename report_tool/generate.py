@@ -36,7 +36,7 @@ def parse_since(value):
             pass
     raise argparse.ArgumentTypeError("Time format should be YYYY-MM-DD HH:MM[:SS] (Beijing time)")
 
-sqlcmd = '''
+sqlcmd = r'''
 WITH selected_records AS (
     SELECT s.* FROM firmware_submissions s
     WHERE (
@@ -46,32 +46,52 @@ WITH selected_records AS (
         OR s.created_at > ($2::timestamp AT TIME ZONE 'Asia/Shanghai')
     )
       AND s.upgrade_or_erec IN ('recovery', 'upgrade')
+), devices AS (
+    SELECT brand, dev, code, split_part(code, '-', 1) AS family,
+           regexp_replace(split_part(code, '-', 1), '([0-9])[A-Z]+$', '\1') AS family_root,
+           substring(code FROM '^[A-Z0-9]{3,}-([A-Z]+)[0-9]') AS letters,
+           substring(code FROM '^[A-Z0-9]{3,}-[A-Z]+([0-9]{1,6})')::int AS digits
+    FROM (SELECT DISTINCT brand, dev, upper(dev) AS code FROM selected_records) d
+), models AS (
+    SELECT model_name, brand, source_file = brand || '_cn' AS cn, is_manual, code, split_part(code, '-', 1) AS family,
+           regexp_replace(split_part(code, '-', 1), '([0-9])[A-Z]+$', '\1') AS family_root,
+           substring(code FROM '^[A-Z0-9]{3,}-([A-Z]+)[0-9]') AS letters,
+           substring(code FROM '^[A-Z0-9]{3,}-[A-Z]+([0-9]{1,6})')::int AS digits
+    FROM (SELECT model_name, source_file, source_file = 'manual_huawei' AS is_manual,
+                 CASE source_file WHEN 'manual_huawei' THEN 'huawei' ELSE split_part(source_file, '_', 1) END AS brand,
+                 upper(regexp_replace(model, '^.*\s', '')) AS code
+          FROM device_models
+          WHERE source_file = 'manual_huawei'
+             OR starts_with(source_file, 'huawei_') OR starts_with(source_file, 'honor_')) m
+), candidates AS (
+    SELECT d.brand, d.dev, m.model_name,
+           rank() OVER (PARTITION BY d.brand, d.dev ORDER BY
+               t.tier, m.brand <> d.brand, NOT m.is_manual,
+               CASE WHEN t.tier < 4 OR m.letters = d.letters THEN 0
+                    WHEN left(m.letters, 1) = left(d.letters, 1) THEN 1 ELSE 2 END,
+               CASE WHEN t.tier < 4 THEN 0 ELSE abs(m.digits - d.digits) END,
+               NOT m.cn) AS position
+    FROM devices d
+    JOIN models m ON m.family_root = d.family_root
+       AND (NOT m.is_manual OR (m.brand = d.brand AND m.code = d.code))
+    CROSS JOIN LATERAL (SELECT CASE
+        WHEN m.family <> d.family THEN 5
+        WHEN m.code = d.code THEN 0
+        WHEN length(d.code) = length(m.code) + 1 AND starts_with(d.code, m.code) THEN 1
+        WHEN length(m.code) = length(d.code) + 1 AND starts_with(m.code, d.code) THEN 2
+        WHEN d.code = m.code || 'CN' THEN 3
+        ELSE 4 END AS tier) t
+    WHERE t.tier = 0 OR (m.brand = d.brand AND (t.tier < 4 OR (d.letters IS NOT NULL AND m.letters IS NOT NULL)))
+), names AS (
+    SELECT brand, dev, string_agg(DISTINCT model_name, ' / ' ORDER BY model_name) AS model_name
+    FROM candidates WHERE position = 1
+    GROUP BY brand, dev
 ), details AS (
-    SELECT s.id, s.brand, s.dev, dm.model_name, s.vendor, s.upgrade_or_erec,
+    SELECT s.id, s.brand, s.dev, n.model_name, s.vendor, s.upgrade_or_erec,
         s.target_bl_version_number, s.base, s.cust, s.preload,
         to_char(s.created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS') AS created_at_beijing
-    FROM selected_records s LEFT JOIN LATERAL (
-        SELECT coalesce(
-            (SELECT string_agg(DISTINCT cn.model_name, ' / ' ORDER BY cn.model_name)
-               FROM device_models cn
-               WHERE cn.model = s.dev AND cn.source_file = s.brand || '_cn'),
-            (SELECT string_agg(DISTINCT a.model_name, ' / ' ORDER BY a.model_name)
-               FROM device_models a
-               WHERE a.model = s.dev AND starts_with(a.source_file, s.brand || '_')),
-            (SELECT string_agg(DISTINCT c2.model_name, ' / ' ORDER BY c2.model_name)
-               FROM device_models c2
-               WHERE s.dev LIKE c2.model || '_' AND c2.source_file = s.brand || '_cn'),
-            (SELECT string_agg(DISTINCT a2.model_name, ' / ' ORDER BY a2.model_name)
-               FROM device_models a2
-               WHERE s.dev LIKE a2.model || '_' AND starts_with(a2.source_file, s.brand || '_')),
-            (SELECT string_agg(DISTINCT c3.model_name, ' / ' ORDER BY c3.model_name)
-               FROM device_models c3
-               WHERE s.dev = c3.model || 'CN' AND c3.source_file = s.brand || '_cn'),
-            (SELECT string_agg(DISTINCT a3.model_name, ' / ' ORDER BY a3.model_name)
-               FROM device_models a3
-               WHERE s.dev = a3.model || 'CN' AND starts_with(a3.source_file, s.brand || '_'))
-        ) AS model_name
-    ) dm ON true
+    FROM selected_records s
+    LEFT JOIN names n ON n.brand = s.brand AND n.dev = s.dev
 )
 SELECT json_build_object(
     'report_date', $1::text, 'timezone', 'Asia/Shanghai', 'since_beijing', $2::text,
