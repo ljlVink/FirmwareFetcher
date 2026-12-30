@@ -129,7 +129,7 @@ WITH packages AS (
     JOIN firmware_packages p ON p.submission_id = s.id
     WHERE $13 = '1'
       AND s.brand = $11 AND s.target_bl_version_number = $8 AND s.content_key IS NULL
-      AND s.upgrade_or_erec <> 'emulater'
+      AND s.upgrade_or_erec NOT IN ('emulater', 'huawei_eular')
       AND EXISTS (SELECT 1 FROM key_calc)
       AND NOT EXISTS (SELECT 1 FROM already_exists)
     GROUP BY s.id

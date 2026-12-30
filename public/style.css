@@ -217,7 +217,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .device-sub { margin-top: 4px; font-size: 11px; font-weight: 400; letter-spacing: 0; color: var(--muted); overflow-wrap: anywhere; }
 .badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px; border: 1px solid var(--btn-border); border-radius: 5px; font-size: 10px; line-height: 1.5; white-space: nowrap; }
 .badge-upgrade { background: var(--upgrade-soft); border-color: var(--upgrade-border); color: var(--upgrade-text); }
-.badge-recovery, .badge-emulater { background: var(--recovery-soft); border-color: var(--recovery-border); color: var(--recovery-text); }
+.badge-recovery, .badge-emulater, .badge-huawei_eular { background: var(--recovery-soft); border-color: var(--recovery-border); color: var(--recovery-text); }
 .badge-rollback { white-space: normal; }
 .target-version { color: var(--version-text); font-size: 12px; font-family: var(--font-mono); overflow-wrap: anywhere; }
 .package-list { display: grid; gap: 7px; margin: 12px 0 0; padding: 0; list-style: none; }

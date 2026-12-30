@@ -86,7 +86,7 @@ const VENDOR_BY_REGION = {
   C828: "porsche_ru",
   C900: "hw_normal",
 };
-const ACTION_LABEL_KEY = { upgrade: "upgrade", recovery: "recovery", rollback: "rollback" };
+const ACTION_LABEL_KEY = { upgrade: "upgrade", recovery: "recovery", rollback: "rollback", huawei_eular: "huaweiEuler" };
 const EMULATER_LABEL_KEY = { arm64: "emulatorArm64", x86: "emulatorX86" };
 const SOURCE_LABEL_KEY = {
   manual_version: "sourceManualVersion",

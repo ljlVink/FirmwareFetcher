@@ -67,6 +67,7 @@ fn validate(v: NewRequest) -> Result<FirmwareInput, String> {
         vendor: clean(v.vendor, "all_cn", 32, "vendor")?,
         upgrade_or_erec: match v.upgrade_or_erec.trim() {
             "emulater" => return Err("Emulator firmware can only be imported by administrators; submissions are not accepted".into()),
+            "huawei_eular" => return Err("openEuler firmware can only be imported by administrators; submissions are not accepted".into()),
             action => action.parse().map_err(|_| "Package type must be upgrade (incremental), recovery (full) or rollback (beta)".to_owned())?,
         },
     })
@@ -219,15 +220,20 @@ fn like_pattern(raw: &str) -> String {
     format!("%{escaped}%")
 }
 
+fn action_filter(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("emulater") => "emulater",
+        Some("huawei_eular") => "huawei_eular",
+        Some(action) => action.parse::<UpdateAction>().map(UpdateAction::as_str).unwrap_or(""),
+        None => "",
+    }
+}
+
 async fn list(req: Request, ctx: RouteContext<Context>) -> Result<Response> {
     let url = req.url()?;
     let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
     let pattern = like_pattern(query.get("q").map(String::as_str).unwrap_or(""));
-    let action = match query.get("action").map(String::as_str) {
-        Some("emulater") => "emulater",
-        Some(action) => action.parse::<UpdateAction>().map(UpdateAction::as_str).unwrap_or(""),
-        None => "",
-    };
+    let action = action_filter(query.get("action").map(String::as_str));
     let include_emulators = query.get("include_emulators").map(String::as_str).unwrap_or("");
     let page = query.get("page")
         .and_then(|value| value.trim().parse::<u32>().ok())
@@ -246,4 +252,38 @@ pub(crate) async fn handle(req: Request, env: Env, ctx: Context) -> Result<Respo
         .get_async("/requests", list)
         .run(req, env)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{action_filter, validate, NewRequest};
+
+    fn sample_request(action: &str) -> NewRequest {
+        NewRequest {
+            brand: None,
+            dev: "openEuler".into(),
+            base: "base".into(),
+            cust: "cust".into(),
+            preload: "preload".into(),
+            patch: None,
+            vendor: Some("arm64".into()),
+            upgrade_or_erec: action.into(),
+            erecovery: false,
+        }
+    }
+
+    #[test]
+    fn action_filter_accepts_huawei_eular() {
+        assert_eq!(action_filter(Some("huawei_eular")), "huawei_eular");
+        assert_eq!(action_filter(Some("emulater")), "emulater");
+        assert_eq!(action_filter(Some("recovery")), "recovery");
+        assert_eq!(action_filter(Some("unknown")), "");
+        assert_eq!(action_filter(None), "");
+    }
+
+    #[test]
+    fn validate_rejects_admin_only_actions() {
+        assert!(validate(sample_request("huawei_eular")).is_err());
+        assert!(validate(sample_request("emulater")).is_err());
+    }
 }
