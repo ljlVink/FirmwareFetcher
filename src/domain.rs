@@ -130,6 +130,13 @@ pub(crate) fn is_numeric_changelog_version(version: &str) -> bool {
     version.len() == 9 && version.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+pub(crate) fn is_patch_package_version(version: &str) -> bool {
+    let bytes = version.trim().as_bytes();
+    bytes.len() > 5
+        && bytes[..5].eq_ignore_ascii_case(b"patch")
+        && bytes[5..].iter().all(u8::is_ascii_digit)
+}
+
 #[derive(Deserialize)]
 pub(crate) struct RefreshSeed {
     pub(crate) id: i64,

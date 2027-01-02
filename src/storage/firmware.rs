@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use worker::{Error, Result};
 
-use crate::domain::{FirmwareInput, FirmwarePackage, InsertAttempt, RefreshSeeds, SubmissionSource};
+use crate::domain::{FirmwareInput, FirmwarePackage, InsertAttempt, RefreshSeeds, SubmissionSource, UpdateAction};
 
 use super::neon::{SqlQuery, SqlResult};
 use super::Repository;
@@ -108,7 +108,25 @@ WITH packages AS (
             )
         ),
         'hex'
-    ) AS url_set_key
+    ) AS url_set_key,
+    (
+        SELECT 'urlset:v1:' || encode(
+            sha256(
+                convert_to(
+                    'FirmwareFetcher URL set v1' || E'\n' ||
+                    string_agg(octet_length(c.url)::text || ':' || c.url, E'\n' ORDER BY c.url COLLATE "C"),
+                    'UTF8'
+                )
+            ),
+            'hex'
+        )
+        FROM (
+            SELECT DISTINCT url
+            FROM packages
+            WHERE btrim(version_number) !~* '^patch[0-9]+$'
+        ) c
+        HAVING count(*) > 0
+    ) AS core_url_set_key
     FROM (SELECT DISTINCT url FROM packages) u
     HAVING count(*) > 0
 ), already_exists AS (
@@ -120,6 +138,18 @@ WITH packages AS (
     ) OR EXISTS (
         SELECT 1 FROM firmware_submissions s
         WHERE s.brand = $11 AND s.url_set_key = k.url_set_key
+    ) OR (
+        $11 = 'huawei'
+        AND $7 = 'recovery'
+        AND k.core_url_set_key IS NOT NULL
+        AND k.url_set_key = k.core_url_set_key
+        AND EXISTS (
+            SELECT 1 FROM firmware_submissions s
+            WHERE s.brand = 'huawei'
+              AND s.upgrade_or_erec = 'recovery'
+              AND s.core_url_set_key = k.core_url_set_key
+              AND s.url_set_key <> s.core_url_set_key
+        )
     )
 ), legacy AS (
     SELECT s.id AS sort_id, s.id::text AS id,
@@ -135,21 +165,35 @@ WITH packages AS (
     GROUP BY s.id
 ), saved_submission AS (
     INSERT INTO firmware_submissions
-        (dev, base, cust, preload, patch, vendor, upgrade_or_erec, target_bl_version_number, content_key, brand, source, url_set_key)
-    SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $11, $12, k.url_set_key
+        (dev, base, cust, preload, patch, vendor, upgrade_or_erec, target_bl_version_number, content_key, brand, source, url_set_key, core_url_set_key)
+    SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $11, $12, k.url_set_key, k.core_url_set_key
     FROM key_calc k
     WHERE NOT EXISTS (SELECT 1 FROM already_exists)
       AND NOT EXISTS (SELECT 1 FROM legacy)
     ON CONFLICT DO NOTHING
-    RETURNING id, created_at, source, dev, brand, vendor, upgrade_or_erec, target_bl_version_number
+    RETURNING id, created_at, source, dev, brand, vendor, upgrade_or_erec, target_bl_version_number, url_set_key, core_url_set_key
 ), saved_packages AS (
     INSERT INTO firmware_packages (submission_id, position, version_number, url)
     SELECT s.id, p.position, p.version_number, p.url
     FROM saved_submission s CROSS JOIN packages p
     RETURNING position, version_number, url
+), deleted_superseded AS (
+    DELETE FROM firmware_submissions old
+    USING saved_submission s
+    WHERE s.brand = 'huawei'
+      AND s.upgrade_or_erec = 'recovery'
+      AND s.core_url_set_key IS NOT NULL
+      AND s.url_set_key <> s.core_url_set_key
+      AND old.brand = 'huawei'
+      AND old.upgrade_or_erec = 'recovery'
+      AND old.core_url_set_key = s.core_url_set_key
+      AND old.url_set_key = old.core_url_set_key
+      AND old.id <> s.id
+    RETURNING old.id
 )
 SELECT jsonb_build_object(
     'legacy', coalesce((SELECT jsonb_agg(jsonb_build_object('id', id, 'packages', packages) ORDER BY sort_id) FROM legacy), '[]'::jsonb),
+    'superseded', (SELECT count(*) FROM deleted_superseded),
     'saved', (
         SELECT jsonb_build_object(
             'id', s.id, 'created_at', to_char(s.created_at, 'YYYY-MM-DD HH24:MI:SS'),
@@ -171,11 +215,26 @@ WHERE id = $1::bigint AND content_key IS NULL
   )
 "#;
 const XML_BASELINE_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtext('cfworker-rs:xml-baseline'))";
+const CORE_URL_LOCK_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtext('cfworker-rs:huawei-recovery-core-url'), hashtext($1))";
 const EXISTING_URL_KEYS_SQL: &str = r#"
 SELECT s.url_set_key
 FROM jsonb_array_elements_text($2::jsonb) AS k(key)
 JOIN firmware_submissions s
   ON s.brand = $1 AND s.url_set_key = k.key
+"#;
+const EXISTING_COVERED_HUAWEI_RECOVERY_KEYS_SQL: &str = r#"
+SELECT s.url_set_key AS key
+FROM jsonb_array_elements_text($1::jsonb) AS k(key)
+JOIN firmware_submissions s
+  ON s.brand = 'huawei' AND s.url_set_key = k.key
+UNION
+SELECT s.core_url_set_key AS key
+FROM jsonb_array_elements_text($1::jsonb) AS k(key)
+JOIN firmware_submissions s
+  ON s.brand = 'huawei'
+ AND s.upgrade_or_erec = 'recovery'
+ AND s.core_url_set_key = k.key
 "#;
 const SEEDS_SQL: &str = r#"
 WITH recovery_pkgs AS (
@@ -251,18 +310,31 @@ impl Repository {
         target: &str,
         packages: &[FirmwarePackage],
         key: &str,
+        core_url_set_key: Option<&str>,
         source: SubmissionSource,
     ) -> Result<InsertAttempt> {
         let packages_json = serde_json::to_string(packages)
             .map_err(|error| Error::RustError(error.to_string()))?;
-        let result = self.db.query(
-            INSERT_SQL,
-            &[
-                &input.dev, &input.base, &input.cust, &input.preload, input.patch.as_deref().unwrap_or(""),
-                &input.vendor, input.upgrade_or_erec.as_str(), target, key, &packages_json, input.brand,
-                source.as_str(), "1",
-            ],
-        ).await?;
+        let patch = input.patch.as_deref().unwrap_or("");
+        let params = [
+            input.dev.as_str(), input.base.as_str(), input.cust.as_str(), input.preload.as_str(), patch,
+            input.vendor.as_str(), input.upgrade_or_erec.as_str(), target, key, &packages_json, input.brand,
+            source.as_str(), "1",
+        ];
+        let result = if input.brand == "huawei" && input.upgrade_or_erec == UpdateAction::Recovery {
+            if let Some(core_key) = core_url_set_key {
+                let mut results = self.db.batch(&[
+                    SqlQuery { query: CORE_URL_LOCK_SQL, params: &[core_key] },
+                    SqlQuery { query: INSERT_SQL, params: &params },
+                ]).await?;
+                results.pop()
+                    .ok_or_else(|| Error::RustError("database returned no insert result".into()))?
+            } else {
+                self.db.query(INSERT_SQL, &params).await?
+            }
+        } else {
+            self.db.query(INSERT_SQL, &params).await?
+        };
         let body = json_body(result)?;
         serde_json::from_str(&body).map_err(|error| Error::RustError(error.to_string()))
     }
@@ -273,21 +345,27 @@ impl Repository {
         target: &str,
         packages: &[FirmwarePackage],
         key: &str,
+        core_url_set_key: Option<&str>,
         source: SubmissionSource,
     ) -> Result<Option<String>> {
         let packages_json = serde_json::to_string(packages)
             .map_err(|error| Error::RustError(error.to_string()))?;
-        let mut results = self.db.batch(&[
-            SqlQuery { query: XML_BASELINE_LOCK_SQL, params: &[] },
-            SqlQuery {
-                query: INSERT_SQL,
-                params: &[
-                    &input.dev, &input.base, &input.cust, &input.preload, input.patch.as_deref().unwrap_or(""),
-                    &input.vendor, input.upgrade_or_erec.as_str(), target, key, &packages_json, input.brand,
-                    source.as_str(), "0",
-                ],
-            },
-        ]).await?;
+        let patch = input.patch.as_deref().unwrap_or("");
+        let params = [
+            input.dev.as_str(), input.base.as_str(), input.cust.as_str(), input.preload.as_str(), patch,
+            input.vendor.as_str(), input.upgrade_or_erec.as_str(), target, key, &packages_json, input.brand,
+            source.as_str(), "0",
+        ];
+        let core_lock_params = core_url_set_key
+            .filter(|_| input.brand == "huawei" && input.upgrade_or_erec == UpdateAction::Recovery)
+            .map(|core_key| [core_key]);
+        let mut queries = Vec::with_capacity(3);
+        queries.push(SqlQuery { query: XML_BASELINE_LOCK_SQL, params: &[] });
+        if let Some(lock_params) = &core_lock_params {
+            queries.push(SqlQuery { query: CORE_URL_LOCK_SQL, params: lock_params });
+        }
+        queries.push(SqlQuery { query: INSERT_SQL, params: &params });
+        let mut results = self.db.batch(&queries).await?;
         let result = results.pop()
             .ok_or_else(|| Error::RustError("database returned no insert result".into()))?;
         let body = json_body(result)?;
@@ -296,9 +374,10 @@ impl Repository {
         Ok(attempt.saved.map(|value| value.to_string()))
     }
 
-    pub(crate) async fn existing_url_set_keys(
+    async fn query_key_batches(
         &self,
-        brand: &str,
+        sql: &str,
+        brand: Option<&str>,
         keys: &[String],
     ) -> Result<HashSet<String>> {
         let mut unique: Vec<&str> = Vec::with_capacity(keys.len());
@@ -321,14 +400,31 @@ impl Repository {
         let mut existing = HashSet::new();
         for group in payloads.chunks(URL_KEY_BATCH_CHUNKS) {
             let results = if group.len() == 1 {
-                vec![self.db.query(EXISTING_URL_KEYS_SQL, &[brand, &group[0]]).await?]
+                match brand {
+                    Some(brand) => vec![self.db.query(sql, &[brand, &group[0]]).await?],
+                    None => vec![self.db.query(sql, &[&group[0]]).await?],
+                }
             } else {
-                let param_pairs: Vec<[&str; 2]> = group.iter().map(|payload| [brand, payload.as_str()]).collect();
-                let queries: Vec<SqlQuery<'_>> = param_pairs
-                    .iter()
-                    .map(|params| SqlQuery { query: EXISTING_URL_KEYS_SQL, params })
-                    .collect();
-                self.db.batch(&queries).await?
+                match brand {
+                    Some(brand) => {
+                        let param_pairs: Vec<[&str; 2]> =
+                            group.iter().map(|payload| [brand, payload.as_str()]).collect();
+                        let queries: Vec<SqlQuery<'_>> = param_pairs
+                            .iter()
+                            .map(|params| SqlQuery { query: sql, params })
+                            .collect();
+                        self.db.batch(&queries).await?
+                    }
+                    None => {
+                        let param_singles: Vec<[&str; 1]> =
+                            group.iter().map(|payload| [payload.as_str()]).collect();
+                        let queries: Vec<SqlQuery<'_>> = param_singles
+                            .iter()
+                            .map(|params| SqlQuery { query: sql, params })
+                            .collect();
+                        self.db.batch(&queries).await?
+                    }
+                }
             };
             for result in results {
                 for mut row in result.rows {
@@ -339,6 +435,21 @@ impl Repository {
             }
         }
         Ok(existing)
+    }
+
+    pub(crate) async fn existing_url_set_keys(
+        &self,
+        brand: &str,
+        keys: &[String],
+    ) -> Result<HashSet<String>> {
+        self.query_key_batches(EXISTING_URL_KEYS_SQL, Some(brand), keys).await
+    }
+
+    pub(crate) async fn existing_covered_huawei_recovery_keys(
+        &self,
+        keys: &[String],
+    ) -> Result<HashSet<String>> {
+        self.query_key_batches(EXISTING_COVERED_HUAWEI_RECOVERY_KEYS_SQL, None, keys).await
     }
 
     pub(crate) async fn refresh_seeds(&self) -> Result<RefreshSeeds> {

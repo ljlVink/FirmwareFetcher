@@ -60,12 +60,17 @@ async fn save_with_key(
     key: &str,
     source: SubmissionSource,
 ) -> Result<Option<String>, SaveError> {
-    let attempt = repository.try_insert_firmware(input, target, packages, key, source).await?;
+    let core_key = fingerprint::core_url_set_key(packages);
+    let attempt = repository
+        .try_insert_firmware(input, target, packages, key, core_key.as_deref(), source)
+        .await?;
     if attempt.legacy.is_empty() {
         return Ok(attempt.saved.map(|value| value.to_string()));
     }
     baseline_legacy(repository, input.brand, attempt.legacy).await?;
-    Ok(repository.insert_firmware_after_baseline(input, target, packages, key, source).await?)
+    Ok(repository
+        .insert_firmware_after_baseline(input, target, packages, key, core_key.as_deref(), source)
+        .await?)
 }
 
 async fn baseline_legacy(

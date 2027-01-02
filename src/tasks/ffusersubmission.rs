@@ -214,32 +214,66 @@ fn parse(input: &[u8]) -> std::result::Result<Vec<Job>, String> {
     }).collect()
 }
 
+fn job_keys(packages: &[FirmwarePackage]) -> (Option<String>, Option<String>, bool) {
+    let url_key = fingerprint::url_set_key(packages);
+    let core_key = fingerprint::core_url_set_key(packages);
+    let is_bare = url_key.is_some() && url_key == core_key;
+    (url_key, core_key, is_bare)
+}
+
+fn is_already_covered(
+    url_key: Option<&str>,
+    is_bare: bool,
+    existing_exact: &HashSet<String>,
+    existing_covered: &HashSet<String>,
+) -> bool {
+    url_key.is_some_and(|key| {
+        existing_exact.contains(key) || (is_bare && existing_covered.contains(key))
+    })
+}
+
 pub(super) async fn enqueue(env: &Env) -> Result<()> {
     let parsed = parse(&download().await?).map_err(Error::RustError)?;
     let total = parsed.len();
     let mut seen = HashSet::with_capacity(total);
-    let mut keys = Vec::with_capacity(total);
+    let mut bare_keys = Vec::with_capacity(total);
+    let mut exact_keys = Vec::new();
     let mut candidates = Vec::with_capacity(total);
     for job in parsed {
-        match fingerprint::url_set_key(&job.packages) {
+        let (url_key, _, is_bare) = job_keys(&job.packages);
+        match url_key {
             Some(key) => {
                 if seen.insert(key.clone()) {
-                    keys.push(key.clone());
-                    candidates.push((Some(key), job));
+                    if is_bare {
+                        bare_keys.push(key.clone());
+                    } else {
+                        exact_keys.push(key.clone());
+                    }
+                    candidates.push((Some(key), is_bare, job));
                 }
             }
-            None => candidates.push((None, job)),
+            None => candidates.push((None, false, job)),
         }
     }
-    let existing = if keys.is_empty() {
-        HashSet::new()
+    let repo = if bare_keys.is_empty() && exact_keys.is_empty() {
+        None
     } else {
-        Repository::connect(env).await?.existing_url_set_keys("huawei", &keys).await?
+        Some(Repository::connect(env).await?)
+    };
+    let existing_covered = match (&repo, bare_keys.is_empty()) {
+        (Some(repo), false) => repo.existing_covered_huawei_recovery_keys(&bare_keys).await?,
+        _ => HashSet::new(),
+    };
+    let existing_exact = match (&repo, exact_keys.is_empty()) {
+        (Some(repo), false) => repo.existing_url_set_keys("huawei", &exact_keys).await?,
+        _ => HashSet::new(),
     };
     let jobs: Vec<Job> = candidates
         .into_iter()
-        .filter(|(key, _)| key.as_deref().map_or(true, |k| !existing.contains(k)))
-        .map(|(_, job)| job)
+        .filter(|(key, is_bare, _)| {
+            !is_already_covered(key.as_deref(), *is_bare, &existing_exact, &existing_covered)
+        })
+        .map(|(_, _, job)| job)
         .collect();
     let skipped = total - jobs.len();
     let queue = env.queue("OTA_REFRESH")?;
@@ -280,12 +314,29 @@ pub(super) async fn process_batch(
         },
     };
 
-    let job_keys: Vec<Option<String>> = jobs
+    let keys: Vec<(Option<String>, Option<String>, bool)> = jobs
         .iter()
-        .map(|job| fingerprint::url_set_key(&job.packages))
+        .map(|job| job_keys(&job.packages))
         .collect();
-    let lookup_keys: Vec<String> = job_keys.iter().flatten().cloned().collect();
-    let mut existing = match repo.existing_url_set_keys("huawei", &lookup_keys).await {
+    let bare_lookup: Vec<String> = keys
+        .iter()
+        .filter_map(|(url_key, _, is_bare)| is_bare.then(|| url_key.clone()).flatten())
+        .collect();
+    let exact_lookup: Vec<String> = keys
+        .iter()
+        .filter_map(|(url_key, _, is_bare)| (!is_bare).then(|| url_key.clone()).flatten())
+        .collect();
+    let mut existing_covered = match repo.existing_covered_huawei_recovery_keys(&bare_lookup).await {
+        Ok(keys) => keys,
+        Err(error) => {
+            let message = error.to_string();
+            for outcome in &mut outcomes {
+                *outcome = Err(Error::RustError(message.clone()));
+            }
+            return (outcomes, notifications);
+        }
+    };
+    let mut existing_exact = match repo.existing_url_set_keys("huawei", &exact_lookup).await {
         Ok(keys) => keys,
         Err(error) => {
             let message = error.to_string();
@@ -296,8 +347,8 @@ pub(super) async fn process_batch(
         }
     };
 
-    for (index, (job, url_key)) in jobs.iter().zip(job_keys).enumerate() {
-        if url_key.as_deref().is_some_and(|key| existing.contains(key)) {
+    for (index, (job, (url_key, core_key, is_bare))) in jobs.iter().zip(keys).enumerate() {
+        if is_already_covered(url_key.as_deref(), is_bare, &existing_exact, &existing_covered) {
             console_log!("ffusersubmission: duplicate firmware");
             continue;
         }
@@ -325,7 +376,10 @@ pub(super) async fn process_batch(
             Ok(Some(_)) => {
                 console_log!("ffusersubmission: inserted firmware");
                 if let Some(key) = url_key {
-                    existing.insert(key);
+                    existing_exact.insert(key);
+                }
+                if let Some(key) = core_key {
+                    existing_covered.insert(key);
                 }
                 notifications.push(PendingNotification {
                     kind: NotificationKind::Ffusersubmission,
@@ -336,7 +390,10 @@ pub(super) async fn process_batch(
             Ok(None) => {
                 console_log!("ffusersubmission: duplicate firmware");
                 if let Some(key) = url_key {
-                    existing.insert(key);
+                    existing_exact.insert(key);
+                }
+                if let Some(key) = core_key {
+                    existing_covered.insert(key);
                 }
             }
             Err(error) => {
@@ -415,5 +472,35 @@ mod tests {
             firmware_name("BRE-AL80", &sp_packages.map(|pair| pair.map(str::to_owned))),
             "BRE-AL80 207.0.0.111(SP18C00E111R1P2)"
         );
+    }
+
+    #[test]
+    fn bare_jobs_are_skipped_when_covered_by_patched_core_key() {
+        let pkg = |version: &str, url: &str| FirmwarePackage {
+            version_number: version.to_owned(),
+            url: url.to_owned(),
+        };
+        let bare = [
+            pkg("BASE 1.0", "http://update.dbankcdn.com/b/full/filelist.xml"),
+            pkg("CUST 1.0", "http://update.dbankcdn.com/c/full/filelist.xml"),
+            pkg("PRELOAD 1.0", "http://update.dbankcdn.com/p/full/filelist.xml"),
+        ];
+        let patched = [
+            pkg("BASE 1.0", "http://update.dbankcdn.com/b/full/filelist.xml"),
+            pkg("CUST 1.0", "http://update.dbankcdn.com/c/full/filelist.xml"),
+            pkg("PRELOAD 1.0", "http://update.dbankcdn.com/p/full/filelist.xml"),
+            pkg("patch01", "http://update.dbankcdn.com/patch/full/filelist.xml"),
+        ];
+        let (bare_url, bare_core, bare_flag) = job_keys(&bare);
+        let (patched_url, patched_core, patched_flag) = job_keys(&patched);
+        assert!(bare_flag);
+        assert!(!patched_flag);
+        assert_eq!(bare_url, patched_core);
+        assert_eq!(bare_core, bare_url);
+
+        let existing_exact = HashSet::new();
+        let existing_covered = HashSet::from([patched_core.unwrap()]);
+        assert!(is_already_covered(bare_url.as_deref(), bare_flag, &existing_exact, &existing_covered));
+        assert!(!is_already_covered(patched_url.as_deref(), patched_flag, &existing_exact, &existing_covered));
     }
 }

@@ -11,19 +11,15 @@ use worker::{
     Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Response, ResponseBody, Url,
 };
 
-use crate::domain::{is_numeric_changelog_version, FirmwarePackage};
+use crate::domain::{is_numeric_changelog_version, is_patch_package_version, FirmwarePackage};
 
 const MAX_XML_SIZE: usize = 1024 * 1024;
 const MAX_PACKAGES: usize = 32;
 const MAX_NODES: usize = 16_384;
 const XML_FETCH_CONCURRENCY: usize = 4;
 
-pub(crate) fn url_set_key(packages: &[FirmwarePackage]) -> Option<String> {
-    let urls: BTreeSet<&str> = packages
-        .iter()
-        .filter(|package| !is_numeric_changelog_version(&package.version_number))
-        .map(|package| package.url.as_str())
-        .collect();
+fn hash_url_set<'a>(urls: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let urls: BTreeSet<&str> = urls.into_iter().collect();
     if urls.is_empty() {
         return None;
     }
@@ -36,6 +32,27 @@ pub(crate) fn url_set_key(packages: &[FirmwarePackage]) -> Option<String> {
         digest.update(url.as_bytes());
     }
     Some(format!("urlset:v1:{:x}", digest.finalize()))
+}
+
+pub(crate) fn url_set_key(packages: &[FirmwarePackage]) -> Option<String> {
+    hash_url_set(
+        packages
+            .iter()
+            .filter(|package| !is_numeric_changelog_version(&package.version_number))
+            .map(|package| package.url.as_str()),
+    )
+}
+
+pub(crate) fn core_url_set_key(packages: &[FirmwarePackage]) -> Option<String> {
+    hash_url_set(
+        packages
+            .iter()
+            .filter(|package| {
+                !is_numeric_changelog_version(&package.version_number)
+                    && !is_patch_package_version(&package.version_number)
+            })
+            .map(|package| package.url.as_str()),
+    )
 }
 
 pub(crate) struct VerifiedPackageSet {
@@ -478,8 +495,8 @@ fn combine(mut packages: Vec<[u8; 32]>, domain: &[u8], prefix: &str) -> Result<S
 
 #[cfg(test)]
 mod tests {
-    use super::{is_full_base_path, package_manifest, url_key, url_set_key};
-    use crate::domain::FirmwarePackage;
+    use super::{core_url_set_key, is_full_base_path, package_manifest, url_key, url_set_key};
+    use crate::domain::{is_patch_package_version, FirmwarePackage};
 
     #[test]
     fn full_base_path_matches_only_prefixed_full_base_zip() {
@@ -561,5 +578,56 @@ mod tests {
             url_set_key(&[pkg("BASE 1.0", &a.replacen("http:", "https:", 1)), pkg("CUST 1.0", b)]).unwrap()
         );
         assert!(url_set_key(&[pkg("123456789", a)]).is_none());
+    }
+
+    #[test]
+    fn core_url_set_key_excludes_patch_packages_only() {
+        let pkg = |version: &str, url: &str| FirmwarePackage {
+            version_number: version.to_owned(),
+            url: url.to_owned(),
+        };
+        let base = "http://update.dbankcdn.com/base/full/filelist.xml";
+        let cust = "http://update.dbankcdn.com/cust/full/filelist.xml";
+        let preload = "http://update.dbankcdn.com/preload/full/filelist.xml";
+        let patch01 = "http://update.dbankcdn.com/patch01/full/filelist.xml";
+        let patch02 = "http://update.dbankcdn.com/patch02/full/filelist.xml";
+        let updater = "http://update.dbankcdn.com/updater/full/updater.zip";
+
+        let bare = [pkg("BASE 1.0", base), pkg("CUST 1.0", cust), pkg("PRELOAD 1.0", preload)];
+        let patched1 = [
+            pkg("BASE 1.0", base),
+            pkg("CUST 1.0", cust),
+            pkg("PRELOAD 1.0", preload),
+            pkg("patch01", patch01),
+        ];
+        let patched2 = [
+            pkg("BASE 1.0", base),
+            pkg("CUST 1.0", cust),
+            pkg("PRELOAD 1.0", preload),
+            pkg(" PATCH02 ", patch02),
+            pkg("123456789", "http://update.dbankcdn.com/cl/full/filelist.xml"),
+        ];
+        let with_updater = [
+            pkg("BASE 1.0", base),
+            pkg("CUST 1.0", cust),
+            pkg("PRELOAD 1.0", preload),
+            pkg("updater.zip", updater),
+        ];
+
+        assert_eq!(url_set_key(&bare), core_url_set_key(&bare));
+        assert_eq!(core_url_set_key(&patched1), url_set_key(&bare));
+        assert_eq!(core_url_set_key(&patched2), url_set_key(&bare));
+        assert_ne!(url_set_key(&patched1), core_url_set_key(&patched1));
+        assert_ne!(url_set_key(&patched1), url_set_key(&patched2));
+        assert_eq!(url_set_key(&with_updater), core_url_set_key(&with_updater));
+        assert_ne!(core_url_set_key(&with_updater), core_url_set_key(&bare));
+        assert!(core_url_set_key(&[pkg("patch01", patch01)]).is_none());
+
+        assert!(is_patch_package_version("patch01"));
+        assert!(is_patch_package_version(" PATCH10 "));
+        assert!(!is_patch_package_version("patch"));
+        assert!(!is_patch_package_version("patch01a"));
+        assert!(!is_patch_package_version("updater.zip"));
+        assert!(!is_patch_package_version("BASE 1.0(SP1patch01)"));
     }
 }

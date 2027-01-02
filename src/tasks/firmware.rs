@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -301,12 +301,14 @@ pub(super) async fn process_batch(
         }
     };
 
+    let mut existing_recovery_core_keys = HashSet::new();
     let mut recovery_tasks = Vec::new();
     for (index, mut upgrade, diff, url_key) in upgrade_hits {
         let already_saved = url_key.as_deref().is_some_and(|key| existing_keys.contains(key));
         if already_saved {
             console_log!("OTA refresh: duplicate action=upgrade target={}", log_target(&diff.target));
         } else {
+            let core_key = fingerprint::core_url_set_key(&diff.packages);
             match save(repo, &mut upgrade, &diff).await {
                 Ok(true) => {
                     console_log!(
@@ -316,6 +318,11 @@ pub(super) async fn process_batch(
                     );
                     if let Some(key) = url_key {
                         existing_keys.insert(key);
+                    }
+                    if upgrade.upgrade_or_erec == UpdateAction::Recovery {
+                        if let Some(key) = core_key {
+                            existing_recovery_core_keys.insert(key);
+                        }
                     }
                     notifications.push(PendingNotification {
                         kind: NotificationKind::Ota,
@@ -331,6 +338,11 @@ pub(super) async fn process_batch(
                     );
                     if let Some(key) = url_key {
                         existing_keys.insert(key);
+                    }
+                    if upgrade.upgrade_or_erec == UpdateAction::Recovery {
+                        if let Some(key) = core_key {
+                            existing_recovery_core_keys.insert(key);
+                        }
                     }
                 }
                 Err(error) => {
@@ -403,23 +415,29 @@ pub(super) async fn process_batch(
             continue;
         }
         let url_key = fingerprint::url_set_key(&full.packages);
-        recovery_hits.push((index, recovery, full, url_key));
+        let core_key = fingerprint::core_url_set_key(&full.packages);
+        let is_bare = url_key.is_some() && url_key == core_key;
+        recovery_hits.push((index, recovery, full, url_key, core_key, is_bare));
     }
 
     if recovery_hits.is_empty() {
         return (outcomes, notifications);
     }
 
-    let pending_recovery_keys: Vec<String> = recovery_hits
+    let pending_bare_keys: Vec<String> = recovery_hits
         .iter()
-        .filter_map(|(_, _, _, key)| key.as_ref().filter(|k| !existing_keys.contains(*k)).cloned())
+        .filter_map(|(_, _, _, key, _, is_bare)| {
+            is_bare
+                .then(|| key.as_ref().filter(|k| !existing_keys.contains(*k) && !existing_recovery_core_keys.contains(*k)).cloned())
+                .flatten()
+        })
         .collect();
-    if !pending_recovery_keys.is_empty() {
-        match repo.existing_url_set_keys("huawei", &pending_recovery_keys).await {
-            Ok(found) => existing_keys.extend(found),
+    if !pending_bare_keys.is_empty() {
+        match repo.existing_covered_huawei_recovery_keys(&pending_bare_keys).await {
+            Ok(found) => existing_recovery_core_keys.extend(found),
             Err(error) => {
                 let message = error.to_string();
-                for (index, _, _, _) in recovery_hits {
+                for (index, _, _, _, _, _) in recovery_hits {
                     outcomes[index] = Err(Error::RustError(message.clone()));
                 }
                 return (outcomes, notifications);
@@ -427,8 +445,31 @@ pub(super) async fn process_batch(
         }
     }
 
-    for (index, mut recovery, full, url_key) in recovery_hits {
-        let already_saved = url_key.as_deref().is_some_and(|key| existing_keys.contains(key));
+    let pending_patched_keys: Vec<String> = recovery_hits
+        .iter()
+        .filter_map(|(_, _, _, key, _, is_bare)| {
+            (!is_bare)
+                .then(|| key.as_ref().filter(|k| !existing_keys.contains(*k)).cloned())
+                .flatten()
+        })
+        .collect();
+    if !pending_patched_keys.is_empty() {
+        match repo.existing_url_set_keys("huawei", &pending_patched_keys).await {
+            Ok(found) => existing_keys.extend(found),
+            Err(error) => {
+                let message = error.to_string();
+                for (index, _, _, _, _, _) in recovery_hits {
+                    outcomes[index] = Err(Error::RustError(message.clone()));
+                }
+                return (outcomes, notifications);
+            }
+        }
+    }
+
+    for (index, mut recovery, full, url_key, core_key, is_bare) in recovery_hits {
+        let already_saved = url_key.as_deref().is_some_and(|key| {
+            existing_keys.contains(key) || (is_bare && existing_recovery_core_keys.contains(key))
+        });
         if already_saved {
             console_log!("OTA refresh: duplicate action=recovery target={}", log_target(&full.target));
             continue;
@@ -438,6 +479,9 @@ pub(super) async fn process_batch(
                 console_log!("OTA refresh: inserted action=recovery target={}", log_target(&full.target));
                 if let Some(key) = url_key {
                     existing_keys.insert(key);
+                }
+                if let Some(key) = core_key {
+                    existing_recovery_core_keys.insert(key);
                 }
                 notifications.push(PendingNotification {
                     kind: NotificationKind::Ota,
@@ -449,6 +493,9 @@ pub(super) async fn process_batch(
                 console_log!("OTA refresh: duplicate action=recovery target={}", log_target(&full.target));
                 if let Some(key) = url_key {
                     existing_keys.insert(key);
+                }
+                if let Some(key) = core_key {
+                    existing_recovery_core_keys.insert(key);
                 }
             }
             Err(error) => {
